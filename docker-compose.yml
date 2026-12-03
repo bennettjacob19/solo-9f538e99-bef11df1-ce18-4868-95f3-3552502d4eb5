@@ -11,8 +11,12 @@ services:
       # 控制面与它拉起的样例子进程在同一容器网络命名空间内，回调走 loopback
       DRILL_RUNS_DIR: /app/runs
       ORCHESTRATOR_BASE_URL: http://127.0.0.1:8000
+      # 临时复测：无人使用的进程最迟在该空闲时限（秒）到期时开始回收
+      RETEST_IDLE_TIMEOUT_SECONDS: "30"
+      RETEST_RECLAIM_GRACE_SECONDS: "5"
+      RETEST_SWEEP_INTERVAL_SECONDS: "1"
     volumes:
-      # 持久化每轮演练的 drill.json、子进程日志与回执报告，便于交付核对
+      # 持久化演练/复测的状态 JSON、子进程日志与回执报告，便于交付核对
       - drill-runs:/app/runs
     restart: unless-stopped
 

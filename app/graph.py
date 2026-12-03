@@ -96,3 +96,54 @@ def build_graph(config: DrillCreate) -> tuple[dict[str, list[str]], dict[str, li
         )
 
     return callers, callees
+
+
+def build_retest_graph(
+    services: list, edges: list
+) -> tuple[list[str], dict[str, list[str]], dict[str, list[str]]]:
+    """校验复测服务目录，返回 (有序服务名列表, callers, callees)。
+
+    与演练共用同一套端点/自环/重复边/环检测规则（复测启动顺序同样要求 DAG：
+    环上没有无依赖的起点可以先就绪）。
+    """
+    names = [s.name for s in services]
+    if len(names) != len(set(names)):
+        dup = sorted({n for n in names if names.count(n) > 1})
+        raise GraphValidationError(f"服务名重复: {dup}")
+
+    name_set = set(names)
+    callers: dict[str, list[str]] = {n: [] for n in names}
+    callees: dict[str, list[str]] = {n: [] for n in names}
+    seen_edges: set[tuple[str, str]] = set()
+
+    for edge in edges:
+        if edge.caller not in name_set:
+            raise GraphValidationError(
+                f"调用关系的 caller '{edge.caller}' 不在 services 列表中"
+            )
+        if edge.callee not in name_set:
+            raise GraphValidationError(
+                f"调用关系的 callee '{edge.callee}' 不在 services 列表中"
+            )
+        if edge.caller == edge.callee:
+            raise GraphValidationError(
+                f"检测到自环依赖，复测目录被拒绝: {edge.caller} -> {edge.callee}",
+                cycle=[edge.caller, edge.callee],
+            )
+        key = (edge.caller, edge.callee)
+        if key in seen_edges:
+            raise GraphValidationError(f"重复的调用关系: {edge.caller} -> {edge.callee}")
+        seen_edges.add(key)
+        callees[edge.caller].append(edge.callee)
+        callers[edge.callee].append(edge.caller)
+
+    cycle = find_cycle(names, callees)
+    if cycle is not None:
+        path = " -> ".join(cycle)
+        raise GraphValidationError(
+            f"复测目录调用关系存在环（{path}），依赖链无法按序就绪，目录被拒绝。"
+            "请去掉环上的某条调用关系后重试。",
+            cycle=cycle,
+        )
+
+    return names, callers, callees

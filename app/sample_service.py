@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """样例服务：由控制面以“真实子进程”拉起的 FastAPI 服务。
 
-环境变量（由 app/orchestrator.py 注入）：
+环境变量（由 app/orchestrator.py / app/retest.py 注入）：
   SERVICE_NAME              服务名
   SERVICE_PORT              监听端口（127.0.0.1）
-  DRILL_ID                  演练 ID
+  DRILL_ID                  演练/复测 ID（复测时为 retest 运行目录标识）
   ORCHESTRATOR_URL          控制面地址，用于回传报告/进度
   DRILL_RUNS_DIR            运行产物根目录（报告文件兜底）
   DEPS_JSON                 依赖列表 [{"name": "orders", "url": "http://127.0.0.1:PORT"}]
@@ -12,8 +12,11 @@
   IGNORE_SIGTERM            "1" 时忽略 SIGTERM
   WRITE_ATTEMPTS            写入失败重试次数
   WRITE_TIMEOUT_SECONDS     单次写入超时
+  SERVER_MODE               "retest" 时为复测常驻模式：启动预热延时、忽略 SIGTERM
+                            （空闲回收由控制面直接 SIGKILL），不做关停收尾
+  STARTUP_DELAY_SECONDS     复测模式下监听端口前的模拟预热延时
 
-关停行为：
+关停行为（演练模式 SERVER_MODE 非 retest）：
   * 主线程安装 SIGTERM 处理器；uvicorn 跑在独立线程的独立事件循环里，
     因此不会覆盖我们的信号处理（uvicorn 仅在主线程安装信号处理器）。
   * 收到 SIGTERM（且未配置忽略）后，在 uvicorn 事件循环中执行收尾：
@@ -21,6 +24,11 @@
     -> 回传报告（HTTP + 落盘双通道）-> 置 server.should_exit 干净退出 0。
   * 任何依赖最终都没拿到成功回执时，以退出码 2 退出（标记收尾失败）。
   * IGNORE_SIGTERM=1 时信号处理器为空操作，进程只能被 SIGKILL 结束。
+
+复测常驻模式（SERVER_MODE=retest）：
+  * 启动先睡 STARTUP_DELAY_SECONDS 再监听，制造真实的“未就绪窗口”供控制面探活等待；
+  * SIGTERM 视为空操作（只记录日志），进程只会被控制面的 SIGKILL 结束，
+    从而保证“已开始回收的进程实际退出后才能重新拉起同名服务”的判定以 wait 回收为准。
 """
 
 from __future__ import annotations
@@ -63,6 +71,10 @@ try:
 except json.JSONDecodeError:
     DEPS = []
 
+# 复测常驻模式：进程作为可复用的临时复测服务，不做 SIGTERM 收尾
+RETEST_MODE = os.environ.get("SERVER_MODE", "") == "retest"
+STARTUP_DELAY = float(os.environ.get("STARTUP_DELAY_SECONDS", "0") or "0")
+
 
 def log(msg: str) -> None:
     print(f"[sample:{NAME} pid={os.getpid()} {now_iso()}] {msg}", flush=True)
@@ -89,6 +101,7 @@ async def health() -> dict[str, Any]:
         "ok": True,
         "service": NAME,
         "pid": os.getpid(),
+        "mode": "retest" if RETEST_MODE else "drill",
         "ignores_sigterm": IGNORE_SIGTERM,
         "finalize_delay_seconds": FINALIZE_DELAY,
         "time": now_iso(),
@@ -314,8 +327,17 @@ async def finalize(server: uvicorn.Server) -> None:
 
 # ---------------------------------------------------------------- 进程入口
 def main() -> int:
-    log(f"启动样例服务 port={PORT} deps={[d.get('name') for d in DEPS]} "
-        f"ignore_sigterm={IGNORE_SIGTERM} drill={DRILL_ID}")
+    log(
+        f"启动样例服务 mode={'retest' if RETEST_MODE else 'drill'} port={PORT} "
+        f"deps={[d.get('name') for d in DEPS]} ignore_sigterm={IGNORE_SIGTERM} "
+        f"startup_delay={STARTUP_DELAY}s drill={DRILL_ID}"
+    )
+
+    # 复测模式：模拟真实服务的预热窗口，此期间端口尚未监听，
+    # 控制面只能靠对 /health 的实际 HTTP 探活等待，而不是假设拉起即就绪。
+    if RETEST_MODE and STARTUP_DELAY > 0:
+        log(f"启动预热延时 {STARTUP_DELAY}s（端口暂不监听）")
+        time.sleep(STARTUP_DELAY)
 
     config = uvicorn.Config(
         app,
@@ -340,6 +362,10 @@ def main() -> int:
     server_thread.start()
 
     def handle_term(signum: int, frame: Any) -> None:
+        if RETEST_MODE:
+            # 复测常驻进程的回收由控制面负责：SIGTERM 只留痕，实际退出以 SIGKILL + wait 为准
+            log("复测常驻模式：收到 SIGTERM，忽略（回收由控制面 SIGKILL 完成）")
+            return
         if IGNORE_SIGTERM:
             # 配置为忽略 SIGTERM：不做任何收尾，等待宽限期后的 SIGKILL
             log("收到 SIGTERM，但配置为 ignore_sigterm，已忽略")

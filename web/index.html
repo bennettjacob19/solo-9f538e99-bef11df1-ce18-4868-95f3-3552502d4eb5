@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>服务关停演练台</title>
+<title>服务关停演练与临时复测台</title>
 <style>
   :root {
     --bg: #0f172a; --panel: #1e293b; --panel2: #273449; --line: #334155;
@@ -44,9 +44,11 @@
   .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
   .b-created { background: #334155; color: #cbd5e1; }
   .b-starting, .b-running, .b-queued, .b-signaling { background: rgba(56,189,248,.18); color: var(--accent); }
-  .b-completed, .b-exited { background: rgba(52,211,153,.18); color: var(--ok); }
+  .b-completed, .b-exited, .b-ready { background: rgba(52,211,153,.18); color: var(--ok); }
   .b-failed, .b-spawn_failed { background: rgba(248,113,113,.18); color: var(--bad); }
-  .b-cancelled { background: rgba(251,191,36,.18); color: var(--warn); }
+  .b-cancelled, .b-returned { background: rgba(251,191,36,.18); color: var(--warn); }
+  .b-reclaiming { background: rgba(167,139,250,.2); color: var(--purple); }
+  .b-provisioning, .b-starting { background: rgba(56,189,248,.18); color: var(--accent); }
   .meta-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; margin-bottom: 12px; }
   .meta-grid .cell { background: var(--panel2); border-radius: 8px; padding: 8px 10px; }
   .meta-grid .k { color: var(--muted); font-size: 11px; }
@@ -124,6 +126,45 @@
     <div class="card" id="detailCard">
       <h2>③ 演练结果</h2>
       <div id="detail"><div class="empty">选择或创建一轮演练后，这里按服务列出<br>发信号时刻 · 写入回执 · 退出原因</div></div>
+    </div>
+  </div>
+</div>
+
+<div class="layout" style="grid-template-columns: 420px 1fr;">
+  <div>
+    <div class="card">
+      <h2>④ 临时复测环境 · 服务目录与申请</h2>
+      <div class="hint" style="margin-top:0">
+        关停演练后选一个入口申请临时复测：沿调用图拉起入口与缺失依赖，
+        依赖经实际 HTTP 探活后才启动调用方；多笔申请共用同一进程，
+        归还后进程在空闲时限到期时回收。
+      </div>
+      <textarea id="retestCatalog" style="height:170px"></textarea>
+      <div class="row">
+        <button onclick="loadRetestExample()">载入复测目录示例</button>
+        <button class="primary" onclick="putRetestCatalog()">PUT 目录</button>
+      </div>
+      <div class="row">
+        <input id="retestEntry" placeholder="入口服务名，如 gateway"
+               style="flex:1;min-width:160px;background:#0b1220;color:#dbeafe;border:1px solid var(--line);border-radius:8px;padding:8px 10px">
+        <button class="primary" onclick="createRetestApp()">申请临时复测</button>
+      </div>
+      <div id="retestErr"></div>
+      <div class="row" style="margin-top:6px">
+        <button onclick="loadRetestApps()">刷新申请列表</button>
+        <button onclick="loadRetestServices()">刷新进程总览</button>
+      </div>
+      <div id="retestAppList" style="margin-top:10px"></div>
+    </div>
+  </div>
+  <div>
+    <div class="card">
+      <h2>⑤ 领用进度与进程状态</h2>
+      <div id="retestDetail"><div class="empty">提交复测申请后，这里按服务列出<br>领用进度 · 运行状态 · PID/端口 · 持有者</div></div>
+    </div>
+    <div class="card">
+      <h2>⑥ 复测服务进程总览（含空闲回收）</h2>
+      <div id="retestSvcOverview"><div class="empty">暂无进程</div></div>
     </div>
   </div>
 </div>
@@ -279,6 +320,166 @@ $("clock").textContent = new Date().toLocaleString("zh-CN", {hour12:false});
 
 loadExample("parallel_clean").then(loadList);
 schedulePoll();
+
+// ============================================================ 临时复测环境
+let selectedRetestApp = null;
+let retestPollTimer = null;
+
+async function loadRetestExample() {
+  const r = await fetch("/api/examples"); const j = await r.json();
+  $("retestCatalog").value = JSON.stringify(j.retest_catalog, null, 2);
+  $("retestErr").innerHTML = "";
+}
+
+async function putRetestCatalog() {
+  $("retestErr").innerHTML = "";
+  let cfg;
+  try { cfg = JSON.parse($("retestCatalog").value); }
+  catch (e) { $("retestErr").innerHTML = `<div class="err">JSON 解析失败：${esc(e.message)}</div>`; return; }
+  const r = await fetch("/api/retest/catalog", {
+    method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify(cfg)
+  });
+  const j = await r.json();
+  if (!r.ok) {
+    const d = j.detail || j;
+    const msg = typeof d === "object" ? (d.message || JSON.stringify(d)) : String(d);
+    $("retestErr").innerHTML = `<div class="err">目录被拒绝（HTTP ${r.status}）：${esc(msg)}</div>`;
+    toast("复测目录非法（如依赖成环）", true);
+    return;
+  }
+  toast(`复测目录已配置，拓扑序：${j.topo_order.join(" → ")}`);
+  loadRetestServices();
+}
+
+async function createRetestApp() {
+  $("retestErr").innerHTML = "";
+  const entry = $("retestEntry").value.trim();
+  if (!entry) { $("retestErr").innerHTML = `<div class="err">请填写入口服务名</div>`; return; }
+  const r = await fetch("/api/retest/applications", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({entry, note: "dashboard"})
+  });
+  const j = await r.json();
+  if (!r.ok) {
+    const d = j.detail || j;
+    const msg = typeof d === "object" ? (d.message || JSON.stringify(d)) : String(d);
+    $("retestErr").innerHTML = `<div class="err">申请失败（HTTP ${r.status}）：${esc(msg)}</div>`;
+    return;
+  }
+  selectedRetestApp = j.application_id;
+  toast(`已受理复测申请，申请号：${j.application_id}`);
+  await loadRetestApps();
+  scheduleRetestPoll();
+}
+
+async function loadRetestApps() {
+  const r = await fetch("/api/retest/applications"); const j = await r.json();
+  $("retestAppList").innerHTML = (j.applications || []).map(a => `
+    <div class="drill-item ${a.application_id===selectedRetestApp?'active':''}"
+         onclick="selectRetestApp('${a.application_id}')">
+      <div class="t">
+        <span class="n">入口 ${esc(a.entry)} <span class="muted mono">${esc(a.application_id)}</span></span>
+        ${badge(a.status)}
+      </div>
+      <div class="m">服务 ${esc(a.services.join(", "))}<br>${fmtFull(a.created_at)}</div>
+      ${a.error ? `<div class="m" style="color:var(--bad)">出错服务：${esc(a.failed_service)} — ${esc(a.error)}</div>` : ""}
+    </div>`).join("") || '<div class="empty">暂无复测申请</div>';
+}
+
+async function selectRetestApp(id) {
+  selectedRetestApp = id;
+  loadRetestApps();
+  const r = await fetch(`/api/retest/applications/${id}`);
+  renderRetestDetail(await r.json());
+  scheduleRetestPoll();
+}
+
+async function returnRetestApp(id) {
+  const r = await fetch(`/api/retest/applications/${id}/return`, {method: "POST"});
+  if (r.ok) { toast(`申请 ${id} 已归还`); const j = await r.json(); renderRetestDetail(j); loadRetestApps(); }
+}
+
+async function probeEntry(url) {
+  try {
+    const r = await fetch(url);
+    const j = await r.json();
+    toast(`入口 /health：${r.status} ok=${j.ok} pid=${j.pid}`);
+  } catch (e) { toast(`入口探活失败：${e.message}`, true); }
+}
+
+function renderRetestDetail(a) {
+  const rows = (a.service_states || []).map(s => `
+    <tr>
+      <td><b>${esc(s.name)}</b><br><span class="muted mono">pid=${esc(s.pid ?? "—")} :${esc(s.port)}</span><br>${badge(s.status)}</td>
+      <td class="mono">${fmtFull(s.started_at)}<br><span class="muted">就绪 ${fmtFull(s.ready_at)}</span></td>
+      <td class="mono">${s.reclaim_started_at ? fmtFull(s.reclaim_started_at) : '<span class="muted">—</span>'}<br>
+        <span class="muted">退出 ${fmtFull(s.exited_at)} code=${esc(s.exit_code ?? "—")}</span></td>
+      <td class="mono">${(s.holders || []).map(h => esc(h)).join(", ") || '<span class="muted">无</span>'}
+        ${s.error ? `<div style="color:var(--bad)">${esc(s.error)}</div>` : ""}</td>
+    </tr>`).join("");
+  $("retestDetail").innerHTML = `
+    <div class="meta-grid">
+      <div class="cell"><div class="k">申请号</div><div class="v">${esc(a.application_id)}</div></div>
+      <div class="cell"><div class="k">入口 / 状态</div><div class="v">${esc(a.entry)} ${badge(a.status)}</div></div>
+      <div class="cell"><div class="k">创建 / 就绪 / 归还</div>
+        <div class="v">${fmtFull(a.created_at)}<br>${fmtFull(a.ready_at)}<br>${fmtFull(a.returned_at)}</div></div>
+      <div class="cell"><div class="k">入口 health</div>
+        <div class="v mono" style="word-break:break-all">${esc(a.entry_health_url || "—")}</div></div>
+    </div>
+    ${a.error ? `<div class="err">启动失败服务：${esc(a.failed_service)} — ${esc(a.error)}；该笔占用已自动释放</div>` : ""}
+    <div class="row">
+      <button onclick="returnRetestApp('${a.application_id}')"
+        ${a.status === "returned" ? "disabled" : ""}>归还申请（幂等）</button>
+      <button onclick="probeEntry('${esc(a.entry_health_url || "")}')"
+        ${a.status === "ready" ? "" : "disabled"}>向入口实发 /health</button>
+      <button onclick="selectRetestApp('${a.application_id}')">刷新</button>
+    </div>
+    <div style="overflow-x:auto;margin-top:8px">
+    <table>
+      <thead><tr><th>服务</th><th>启动/就绪时刻</th><th>回收/退出</th><th>持有申请</th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="4" class="empty">暂无服务状态</td></tr>'}</tbody>
+    </table>
+    </div>`;
+}
+
+async function loadRetestServices() {
+  const r = await fetch("/api/retest/services"); const j = await r.json();
+  const svcs = j.services || [];
+  $("retestSvcOverview").innerHTML = `
+    <div class="hint" style="margin-top:0">空闲回收时限：${esc(j.idle_timeout_seconds)}s；
+      reclaiming 的进程实际退出（exited）后才能同名重启。</div>
+    <table style="margin-top:6px">
+      <thead><tr><th>服务</th><th>状态</th><th>PID/端口</th><th>持有者</th><th>就绪/回收/退出时刻</th></tr></thead>
+      <tbody>${svcs.map(s => `
+        <tr>
+          <td><b>${esc(s.name)}</b></td>
+          <td>${badge(s.status)}</td>
+          <td class="mono">pid=${esc(s.pid ?? "—")} :${esc(s.port)}</td>
+          <td class="mono">${(s.holders || []).map(esc).join(", ") || '<span class="muted">无</span>'}</td>
+          <td class="mono">${fmtFull(s.ready_at)}<br><span class="muted">回收 ${fmtFull(s.reclaim_started_at)} · 退出 ${fmtFull(s.exited_at)}</span></td>
+        </tr>`).join("") || '<tr><td colspan="5" class="empty">暂无进程</td></tr>'}
+      </tbody>
+    </table>`;
+}
+
+async function retestPollOnce() {
+  try {
+    if (selectedRetestApp) {
+      const r = await fetch(`/api/retest/applications/${selectedRetestApp}`);
+      if (r.ok) renderRetestDetail(await r.json());
+    }
+    await loadRetestApps();
+    await loadRetestServices();
+  } catch (e) {}
+}
+function scheduleRetestPoll() {
+  if (retestPollTimer) clearInterval(retestPollTimer);
+  retestPollTimer = setInterval(retestPollOnce, 1500);
+}
+loadRetestExample();
+loadRetestApps();
+loadRetestServices();
+scheduleRetestPoll();
 </script>
 </body>
 </html>

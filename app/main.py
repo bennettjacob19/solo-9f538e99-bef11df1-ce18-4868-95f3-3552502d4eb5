@@ -18,7 +18,14 @@ from fastapi.responses import FileResponse
 
 from .graph import GraphValidationError
 from .orchestrator import DrillManager
-from .schemas import DrillCreate, ProgressEvent, ServiceReport
+from .retest import IDLE_TIMEOUT_SECONDS, RetestManager
+from .schemas import (
+    DrillCreate,
+    ProgressEvent,
+    RetestApplicationCreate,
+    RetestCatalog,
+    ServiceReport,
+)
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
@@ -75,32 +82,45 @@ EXAMPLE_CYCLE_INVALID: dict[str, Any] = {
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     manager: DrillManager = app.state.manager
+    retest: RetestManager = app.state.retest
     try:
         yield
     finally:
         # 控制面退出时兜底杀掉本进程拉起的样例子进程，避免孤儿
         await manager.shutdown_all_processes()
+        await retest.shutdown_all_processes()
 
 
 app = FastAPI(
-    title="服务关停演练平台 Shutdown Drill",
-    version="1.0.0",
+    title="服务关停演练与临时复测平台 Shutdown Drill & Retest",
+    version="2.0.0",
     description=(
-        "检修前关停一组服务的本地演练：\n\n"
+        "## 关停演练\n\n"
         "1. `POST /api/drills` 提交调用关系、各进程宽限期与并行关停上限（成环返回 400）；\n"
         "2. `POST /api/drills/{id}/start` 拉起真实子进程并开始编排；\n"
         "3. `GET /api/drills/{id}` 轮询每个服务的发信号时刻、写入回执与退出原因。\n\n"
-        "方向约定：边 `caller -> callee` 表示 caller 调用 callee；"
-        "caller 收尾时向 callee 写最后一笔数据，callee 等所有 caller 实际退出后才被关停。"
+        "## 临时复测环境（演练后复测）\n\n"
+        "1. `PUT /api/retest/catalog` 配置复测服务目录（服务与调用关系，成环 400）；\n"
+        "2. `POST /api/retest/applications` 选一个入口申请临时复测环境，提交即返回申请号；\n"
+        "   控制面沿原调用图拉起入口和缺失的样例进程，依赖经实际 HTTP 探活后才启动调用方，\n"
+        "   同轮多笔申请共用同一服务进程；\n"
+        "3. `GET /api/retest/applications/{id}` 凭申请号查领用进度与各服务运行状态/PID，\n"
+        "   依赖链全部就绪后可向入口实发 `/health`；\n"
+        "4. `POST /api/retest/applications/{id}/return` 归还（幂等，归还后始终显示已归还）；\n"
+        "5. 无人使用的进程最迟在空闲时限到期时回收，回收前可被新申请复用；\n"
+        "   已开始回收的进程实际退出后才能重新拉起同名服务。\n\n"
+        "方向约定：边 `caller -> callee` 表示 caller 调用 callee。"
     ),
     lifespan=lifespan,
     openapi_tags=[
         {"name": "drills", "description": "演练的创建、启动、取消与结果查询"},
         {"name": "sample-callback", "description": "样例子进程回传报告/进度（由样例自动调用）"},
+        {"name": "retest", "description": "临时复测环境：服务目录、申请、领用进度、归还、进程状态"},
         {"name": "meta", "description": "健康检查与示例配置"},
     ],
 )
 app.state.manager = DrillManager()
+app.state.retest = RetestManager()
 
 
 @app.get("/", include_in_schema=False)
@@ -117,13 +137,31 @@ async def health() -> dict[str, Any]:
     }
 
 
+RETEST_EXAMPLE_CATALOG: dict[str, Any] = {
+    "services": [
+        {"name": "gateway", "startup_delay_seconds": 0.2},
+        {"name": "worker", "startup_delay_seconds": 0.3},
+        {"name": "api", "startup_delay_seconds": 0.2},
+        {"name": "db", "startup_delay_seconds": 0.1},
+    ],
+    "edges": [
+        {"caller": "gateway", "callee": "api"},
+        {"caller": "worker", "callee": "api"},
+        {"caller": "api", "callee": "db"},
+    ],
+}
+
+
 @app.get("/api/examples", tags=["meta"], summary="获取可直接粘贴的示例配置")
 async def examples() -> dict[str, Any]:
     return {
         "parallel_clean": EXAMPLE_PARALLEL,
         "grace_timeout_and_ignore_kill": EXAMPLE_KILL,
         "cycle_rejected_invalid": EXAMPLE_CYCLE_INVALID,
-        "note": "cycle_rejected_invalid 提交后应收到 400；前两个可直接创建并启动。",
+        "retest_catalog": RETEST_EXAMPLE_CATALOG,
+        "note": "cycle_rejected_invalid 提交后应收到 400；演练前两个可直接创建并启动；"
+        "retest_catalog 用于 PUT /api/retest/catalog，之后 POST /api/retest/applications "
+        "选 gateway 或 worker 作为入口申请复测环境。",
     }
 
 
@@ -241,6 +279,117 @@ async def service_progress(drill_id: str, name: str, event: ProgressEvent) -> di
         raise HTTPException(status_code=404, detail=f"service '{name}' not found")
     manager.apply_progress(drill, name, event.model_dump())
     return {"ok": True}
+
+
+# ============================================================ 临时复测环境
+@app.put(
+    "/api/retest/catalog",
+    tags=["retest"],
+    summary="配置复测服务目录（服务清单 + 调用关系；成环 400 拒绝）",
+)
+async def put_retest_catalog(catalog: RetestCatalog) -> dict[str, Any]:
+    retest: RetestManager = app.state.retest
+    try:
+        return retest.set_catalog(catalog)
+    except GraphValidationError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"message": str(exc), "cycle": exc.cycle, "rejected": True},
+        ) from exc
+
+
+@app.get("/api/retest/catalog", tags=["retest"], summary="查看当前复测服务目录与拓扑序")
+async def get_retest_catalog() -> dict[str, Any]:
+    return app.state.retest.catalog_dict()
+
+
+@app.post(
+    "/api/retest/applications",
+    tags=["retest"],
+    status_code=201,
+    summary="申请临时复测环境：选一个入口，提交即返回申请号",
+)
+async def create_retest_application(payload: RetestApplicationCreate) -> dict[str, Any]:
+    retest: RetestManager = app.state.retest
+    try:
+        application = await retest.create_application(payload)
+    except KeyError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"message": f"入口服务 {exc.args[0]} 不在复测目录中", "rejected": True},
+        ) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return application.to_dict(retest.instances)
+
+
+@app.get(
+    "/api/retest/applications",
+    tags=["retest"],
+    summary="列出全部复测申请（最新在前）",
+)
+async def list_retest_applications() -> dict[str, Any]:
+    return {"applications": app.state.retest.list_applications()}
+
+
+@app.get(
+    "/api/retest/applications/{application_id}",
+    tags=["retest"],
+    summary="凭申请号查领用进度，以及各服务运行状态与 PID",
+)
+async def get_retest_application(application_id: str) -> dict[str, Any]:
+    retest: RetestManager = app.state.retest
+    application = retest.get_application(application_id)
+    if application is None:
+        raise HTTPException(
+            status_code=404, detail=f"复测申请 '{application_id}' 不存在"
+        )
+    return application.to_dict(retest.instances)
+
+
+@app.post(
+    "/api/retest/applications/{application_id}/return",
+    tags=["retest"],
+    summary="归还申请（幂等；归还后始终显示已归还，进程按空闲时限回收）",
+)
+async def return_retest_application(application_id: str) -> dict[str, Any]:
+    retest: RetestManager = app.state.retest
+    try:
+        application = await retest.return_application(application_id)
+    except KeyError as exc:
+        raise HTTPException(
+            status_code=404, detail=f"复测申请 '{exc.args[0]}' 不存在"
+        ) from exc
+    return application.to_dict(retest.instances)
+
+
+@app.get(
+    "/api/retest/services",
+    tags=["retest"],
+    summary="查看全部复测服务进程的运行状态、PID、端口与持有者",
+)
+async def retest_services() -> dict[str, Any]:
+    retest: RetestManager = app.state.retest
+    return {
+        "idle_timeout_seconds": IDLE_TIMEOUT_SECONDS,
+        "services": retest.service_overview(),
+    }
+
+
+@app.get(
+    "/api/retest/services/{name}/logs",
+    tags=["retest"],
+    summary="查看某个复测服务进程的日志末尾",
+)
+async def retest_service_logs(name: str, tail: int = 200) -> dict[str, Any]:
+    retest: RetestManager = app.state.retest
+    if name not in retest.specs:
+        raise HTTPException(status_code=404, detail=f"复测目录中没有服务 '{name}'")
+    return {
+        "service": name,
+        "tail": max(1, min(tail, 2000)),
+        "lines": retest.read_log_tail(name, max(1, min(tail, 2000))),
+    }
 
 
 # 便于 `python -m app.main` 直接启动

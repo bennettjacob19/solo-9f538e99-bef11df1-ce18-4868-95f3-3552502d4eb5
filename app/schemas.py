@@ -133,26 +133,69 @@ class ProgressEvent(BaseModel):
     at: str | None = None
 
 
-class DrillStatusLiteral(str):
-    """状态字面量仅用于文档展示。"""
+# ============================================================
+# 临时复测环境（关停演练后的临时复测申请）
+# ============================================================
+class RetestServiceSpec(BaseModel):
+    """复测服务目录中的一个服务（同名服务全局只对应一个复用进程）。"""
+
+    name: str = Field(
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9_.-]+$",
+        description="服务唯一名，例如 gateway、orders-db。",
+        examples=["gateway"],
+    )
+    startup_delay_seconds: float = Field(
+        ge=0,
+        le=60,
+        default=0.0,
+        description=(
+            "样例进程启动后、开始监听 /health 之前的模拟预热延时（秒），"
+            "用于实测“依赖通过实际 HTTP 探活后才启动调用方”的等待行为。"
+        ),
+        examples=[0.2],
+    )
 
 
-DRILL_STATUSES = ("created", "starting", "running", "completed", "failed", "cancelled")
-SERVICE_STATUSES = (
-    "pending",
-    "starting",
-    "running",
-    "queued",
-    "signaling",
-    "exited",
-    "spawn_failed",
+class RetestCatalog(BaseModel):
+    """复测服务目录：一组服务与它们之间的调用关系（必须是 DAG，成环拒绝）。"""
+
+    services: list[RetestServiceSpec] = Field(min_length=1, description="复测目录中的全部服务。")
+    edges: list[EdgeSpec] = Field(
+        default_factory=list,
+        description="调用关系列表；方向与演练一致：caller 调用 callee，启动时 callee 先就绪。",
+    )
+
+
+class RetestApplicationCreate(BaseModel):
+    """值班员在 /docs 提交的临时复测环境申请。"""
+
+    entry: str = Field(
+        min_length=1,
+        max_length=64,
+        description="入口服务名：沿调用图把该入口及其全部缺失依赖拉起；就绪后可对它实发 /health。",
+        examples=["gateway"],
+    )
+    note: str = Field(default="", max_length=256, description="申请备注（可选，仅用于展示）。")
+    startup_timeout_seconds: float = Field(
+        gt=0,
+        le=120,
+        default=30.0,
+        description="本笔申请的最长领用等待：从提交到整条依赖链全部通过 HTTP 探活的时限。",
+    )
+
+
+RETEST_APP_STATUSES = (
+    "provisioning",  # 已受理，正在沿调用图拉起进程
+    "ready",         # 入口及整条依赖链全部通过 HTTP 探活，可实发 /health
+    "failed",        # 启动失败（出错服务与原因见 failed_service/error），占用已自动释放
+    "returned",      # 已归还（终态，始终显示已归还）
 )
-ExitReason = Literal[
-    "clean_exit_after_final_writes",
-    "clean_exit_but_receipts_incomplete",
-    "finalize_failed_write_not_acknowledged",
-    "sigkill_after_grace__sigterm_ignored",
-    "sigkill_after_grace__finalize_incomplete",
-    "sigkill_after_grace__still_running",
-    "cancelled_by_user_sigkill",
-]
+RETEST_SERVICE_STATUSES = (
+    "starting",      # 进程已拉起，尚未通过 /health 探活
+    "running",       # 已通过实际 HTTP 探活，可被调用方依赖 / 被新申请复用
+    "reclaiming",    # 空闲时限到期开始回收（SIGTERM 已发出，进程尚未实际退出）
+    "exited",        # 回收完成、进程已实际退出（此后同名服务才能重新拉起）
+    "failed",        # 启动失败（进程提前退出或探活超时）
+)
